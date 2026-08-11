@@ -2,7 +2,8 @@ name: Deploy Firefox to Cloud Foundry
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -18,24 +19,53 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install Cloud Foundry CLI v8
         shell: bash
         run: |
+          set -euo pipefail
+
           wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/cli.cloudfoundry.org.gpg
+            | sudo gpg --dearmor --yes \
+                -o /usr/share/keyrings/cli.cloudfoundry.org.gpg
+
           echo "deb [signed-by=/usr/share/keyrings/cli.cloudfoundry.org.gpg] https://packages.cloudfoundry.org/debian stable main" \
-            | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
+            | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list >/dev/null
+
           sudo apt-get update
           sudo apt-get install -y cf8-cli jq
+
+          cf version
+          jq --version
+
+      - name: Validate secrets
+        shell: bash
+        env:
+          CF_API: ${{ secrets.CF_API }}
+          CF_USER: ${{ secrets.CF_USER }}
+          CF_PASS: ${{ secrets.CF_PASS }}
+          FIREFOX_PASSWORD: ${{ secrets.FIREFOX_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          for variable in CF_API CF_USER CF_PASS FIREFOX_PASSWORD; do
+            if [ -z "${!variable:-}" ]; then
+              echo "::error::Missing GitHub secret: $variable"
+              exit 1
+            fi
+          done
 
       - name: Create manifest
         shell: bash
         run: |
+          set -euo pipefail
+
           cat > manifest.yml <<'YAML'
           ---
           version: 1
+
           applications:
             - name: firefox
               instances: 1
@@ -43,8 +73,10 @@ jobs:
               disk_quota: 2G
               timeout: 180
               health-check-type: port
+
               docker:
                 image: jlesage/firefox:latest
+
               env:
                 TZ: Asia/Shanghai
                 DISPLAY_WIDTH: "1600"
@@ -54,7 +86,9 @@ jobs:
                 VNC_PASSWORD: ((firefox_password))
           YAML
 
-      - name: Login and automatically select org and space
+          cat manifest.yml
+
+      - name: Login and select org and space
         shell: bash
         env:
           CF_API: ${{ secrets.CF_API }}
@@ -62,35 +96,59 @@ jobs:
           CF_PASS: ${{ secrets.CF_PASS }}
         run: |
           set -euo pipefail
-          cf api "$CF_API"
-          cf auth "$CF_USER ""$CF_PASS"
 
-          ORGS_JSON="$(cf curl '/v3/organizations?per_page=5000')"
-          ORG_COUNT="$(jq '.pagination.total_results' <<<"$ORGS_JSON")"
+          cf api "$CF_API"
+          cf auth "$CF_USER" "$CF_PASS"
+
+          ORGS_JSON="$(cf curl "/v3/organizations?per_page=5000")"
+          ORG_COUNT="$(jq -r '.pagination.total_results' <<<"$ORGS_JSON")"
+
           if [ "$ORG_COUNT" -ne 1 ]; then
-            echo "Expected exactly one accessible org, found $ORG_COUNT:"
+            echo "::error::Expected exactly one organization, found $ORG_COUNT"
             jq -r '.resources[].name' <<<"$ORGS_JSON"
             exit 1
           fi
+
           ORG_NAME="$(jq -r '.resources[0].name' <<<"$ORGS_JSON")"
           ORG_GUID="$(jq -r '.resources[0].guid' <<<"$ORGS_JSON")"
+
           cf target -o "$ORG_NAME"
 
-          SPACES_JSON="$(cf curl "/v3/spaces?organization_guids=$ORG_GUID&per_page=5000")"
-          SPACE_COUNT="$(jq '.pagination.total_results' <<<"$SPACES_JSON")"
+          SPACES_JSON="$(
+            cf curl "/v3/spaces?organization_guids=${ORG_GUID}&per_page=5000"
+          )"
+
+          SPACE_COUNT="$(jq -r '.pagination.total_results' <<<"$SPACES_JSON")"
+
           if [ "$SPACE_COUNT" -ne 1 ]; then
-            echo "Expected exactly one accessible space in $ORG_NAME, found $SPACE_COUNT:"
+            echo "::error::Expected exactly one space, found $SPACE_COUNT"
             jq -r '.resources[].name' <<<"$SPACES_JSON"
             exit 1
           fi
+
           SPACE_NAME="$(jq -r '.resources[0].name' <<<"$SPACES_JSON")"
+
           cf target -o "$ORG_NAME" -s "$SPACE_NAME"
-          echo "Using org=$ORG_NAME, space=$SPACE_NAME"
+
+          echo "Using org: $ORG_NAME"
+          echo "Using space: $SPACE_NAME"
 
       - name: Deploy Firefox
         shell: bash
         env:
           FIREFOX_PASSWORD: ${{ secrets.FIREFOX_PASSWORD }}
         run: |
-          cf push -f manifest.yml --var firefox_password="$FIREFOX_PASSWORD"
+          set -euo pipefail
+
+          cf push \
+            -f manifest.yml \
+            --var "firefox_password=${FIREFOX_PASSWORD}"
+
           cf app firefox
+
+      - name: Show deployment logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          cf app firefox || true
+          cf logs firefox --recent || true
