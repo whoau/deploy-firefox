@@ -1,154 +1,115 @@
-name: Deploy Firefox to Cloud Foundry
+name: 自动部署Firefox到SAP
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+    inputs:
+      app_name:
+        description: '应用名称（可选，留空则自动生成）'
+        required: false
+        default: ''
 
-permissions:
-  contents: read
-
-concurrency:
-  group: cloud-foundry-firefox
-  cancel-in-progress: true
+env:
+  DOCKER_IMAGE: ${{ secrets.DOCKER_IMAGE || 'ghcr.io/eooce/firefox:latest' }}
+  MEMORY: ${{ secrets.MEMORY || '1536M' }}
+  DISK: ${{ secrets.DISK || '2048M' }}
+  # 不再硬编码 CF_API，而是从 secret 读取，在步骤中直接使用
 
 jobs:
-  deploy:
+  deploy-app:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    - name: Checkout code
+      uses: actions/checkout@v4
 
-      - name: Install Cloud Foundry CLI v8
-        shell: bash
-        run: |
-          set -euo pipefail
+    - name: Install CF CLI
+      run: |
+        wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo apt-key add -
+        echo "deb https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
+        sudo apt-get update
+        sudo apt-get install -y cf8-cli
 
-          wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key \
-            | sudo gpg --dearmor --yes \
-                -o /usr/share/keyrings/cli.cloudfoundry.org.gpg
+    - name: Determine app name
+      run: |
+        RANDOM_STR=$(head /dev/urandom | tr -dc 'a-z' | head -c 6)
+        if [ -n "${{ github.event.inputs.app_name }}" ]; then
+          echo "APP_NAME=${{ github.event.inputs.app_name }}" >> $GITHUB_ENV
+        else
+          echo "APP_NAME=firefox-$RANDOM_STR" >> $GITHUB_ENV
+        fi
+        echo "使用API端点: ${{ secrets.CF_API }}"
+        echo "应用名称: $APP_NAME"
 
-          echo "deb [signed-by=/usr/share/keyrings/cli.cloudfoundry.org.gpg] https://packages.cloudfoundry.org/debian stable main" \
-            | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list >/dev/null
+    - name: Login to Cloud Foundry
+      run: |
+        # 使用 secret 中的 CF_API、CF_USER、CF_PASS
+        cf login -a "${{ secrets.CF_API }}" -u "${{ secrets.CF_USER }}" -p "${{ secrets.CF_PASS }}"
 
-          sudo apt-get update
-          sudo apt-get install -y cf8-cli jq
+        # 获取第一个组织（跳过标题行）
+        ORG=$(cf orgs | tail -n +4 | head -1 | awk '{print $1}')
+        echo "Selected org: $ORG"
+        echo "ORG=$ORG" >> $GITHUB_ENV
 
-          cf version
-          jq --version
+        # 获取第一个空间（跳过标题行）
+        SPACE=$(cf spaces | tail -n +4 | head -1 | awk '{print $1}')
+        echo "Selected space: $SPACE"
+        echo "SPACE=$SPACE" >> $GITHUB_ENV
 
-      - name: Validate secrets
-        shell: bash
-        env:
-          CF_API: ${{ secrets.CF_API }}
-          CF_USER: ${{ secrets.CF_USER }}
-          CF_PASS: ${{ secrets.CF_PASS }}
-          FIREFOX_PASSWORD: ${{ secrets.FIREFOX_PASSWORD }}
-        run: |
-          set -euo pipefail
+        # 使用获取的组织和空间重新登录
+        cf login -a "${{ secrets.CF_API }}" -u "${{ secrets.CF_USER }}" -p "${{ secrets.CF_PASS }}" -o "$ORG" -s "$SPACE"
 
-          for variable in CF_API CF_USER CF_PASS FIREFOX_PASSWORD; do
-            if [ -z "${!variable:-}" ]; then
-              echo "::error::Missing GitHub secret: $variable"
-              exit 1
+    - name: Deploy application
+      run: |
+        if cf push ${{ env.APP_NAME }} --docker-image ${{ env.DOCKER_IMAGE }} -m ${{ env.MEMORY }} -k ${{ env.DISK }} --health-check-type port; then
+          echo "Deployment successful"
+        else
+          cf delete ${{ env.APP_NAME }} -f
+          echo "伙计,没资源了,部署失败,请明天早上8:10至9:00再尝试部署,已清理失败部署残留"
+          exit 1
+        fi
+        
+    - name: Set environment variables and restart app
+      run: |
+        # 使用 FIREFOX_PASSWORD 作为 VNC 密码
+        cf set-env ${{ env.APP_NAME }} LANG "zh_CN.UTF-8"
+        cf set-env ${{ env.APP_NAME }} VNC_PASSWORD "${{ secrets.FIREFOX_PASSWORD }}"
+        
+        # 可选：从 .env 文件读取自定义环境变量
+        if [ -f .env ]; then
+          while IFS= read -r line; do
+            if [[ ! "$line" =~ ^# ]] && [[ -n "$line" ]]; then
+              IFS='=' read -r key value <<< "$line"
+              cf set-env ${{ env.APP_NAME }} "$key" "$value"
             fi
-          done
+          done < .env
+        fi
+        
+        sleep 3
+        cf restage ${{ env.APP_NAME }}
 
-      - name: Create manifest
-        shell: bash
-        run: |
-          set -euo pipefail
+    - name: Verify deployment
+      run: |
+        STATUS=$(cf app ${{ env.APP_NAME }} | grep "requested state:" | awk '{print $3}')
+        if [ "$STATUS" = "started" ]; then
+          echo "✅ firefox启动成功"
+        else
+          echo "❌ 应用启动失败，当前状态: $STATUS"
+          echo "查看应用日志:"
+          cf logs ${{ env.APP_NAME }} --recent
+          exit 1
+        fi
+        
+    - name: 详细部署信息
+      run: |
+        echo "🚀 部署完成！详细信息如下："
+        echo "API端点: ${{ secrets.CF_API }}"
+        echo "组织(ORG): ${{ env.ORG }}"
+        echo "空间(SPACE): ${{ env.SPACE }}"
+        echo "应用名称(App Name): ${{ env.APP_NAME }}"
 
-          cat > manifest.yml <<'YAML'
-          ---
-          version: 1
-
-          applications:
-            - name: firefox
-              instances: 1
-              memory: 2G
-              disk_quota: 2G
-              timeout: 180
-              health-check-type: port
-
-              docker:
-                image: jlesage/firefox:latest
-
-              env:
-                TZ: Asia/Shanghai
-                DISPLAY_WIDTH: "1600"
-                DISPLAY_HEIGHT: "900"
-                KEEP_APP_RUNNING: "1"
-                ENABLE_CJK_FONT: "1"
-                VNC_PASSWORD: ((firefox_password))
-          YAML
-
-          cat manifest.yml
-
-      - name: Login and select org and space
-        shell: bash
-        env:
-          CF_API: ${{ secrets.CF_API }}
-          CF_USER: ${{ secrets.CF_USER }}
-          CF_PASS: ${{ secrets.CF_PASS }}
-        run: |
-          set -euo pipefail
-
-          cf api "$CF_API"
-          cf auth "$CF_USER" "$CF_PASS"
-
-          ORGS_JSON="$(cf curl "/v3/organizations?per_page=5000")"
-          ORG_COUNT="$(jq -r '.pagination.total_results' <<<"$ORGS_JSON")"
-
-          if [ "$ORG_COUNT" -ne 1 ]; then
-            echo "::error::Expected exactly one organization, found $ORG_COUNT"
-            jq -r '.resources[].name' <<<"$ORGS_JSON"
-            exit 1
-          fi
-
-          ORG_NAME="$(jq -r '.resources[0].name' <<<"$ORGS_JSON")"
-          ORG_GUID="$(jq -r '.resources[0].guid' <<<"$ORGS_JSON")"
-
-          cf target -o "$ORG_NAME"
-
-          SPACES_JSON="$(
-            cf curl "/v3/spaces?organization_guids=${ORG_GUID}&per_page=5000"
-          )"
-
-          SPACE_COUNT="$(jq -r '.pagination.total_results' <<<"$SPACES_JSON")"
-
-          if [ "$SPACE_COUNT" -ne 1 ]; then
-            echo "::error::Expected exactly one space, found $SPACE_COUNT"
-            jq -r '.resources[].name' <<<"$SPACES_JSON"
-            exit 1
-          fi
-
-          SPACE_NAME="$(jq -r '.resources[0].name' <<<"$SPACES_JSON")"
-
-          cf target -o "$ORG_NAME" -s "$SPACE_NAME"
-
-          echo "Using org: $ORG_NAME"
-          echo "Using space: $SPACE_NAME"
-
-      - name: Deploy Firefox
-        shell: bash
-        env:
-          FIREFOX_PASSWORD: ${{ secrets.FIREFOX_PASSWORD }}
-        run: |
-          set -euo pipefail
-
-          cf push \
-            -f manifest.yml \
-            --var "firefox_password=${FIREFOX_PASSWORD}"
-
-          cf app firefox
-
-      - name: Show deployment logs on failure
-        if: failure()
-        shell: bash
-        run: |
-          cf app firefox || true
-          cf logs firefox --recent || true
+        ROUTE=$(cf app ${{ env.APP_NAME }} | grep "routes:" | awk '{print $2}')
+        if [ -n "$ROUTE" ]; then
+          echo "Firefox—URL: https://$ROUTE"
+        else
+          echo "⚠️ 未找到应用路由，请检查部署状态。"
+        fi
