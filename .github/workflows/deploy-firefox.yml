@@ -1,4 +1,4 @@
-name: 自动部署Firefox到SAP
+name: 自动部署 Firefox 到 SAP Cloud Foundry
 
 on:
   workflow_dispatch:
@@ -9,107 +9,121 @@ on:
         default: ''
 
 env:
+  # 可从 Secrets 覆盖的默认值（如果没设置则使用硬编码默认）
   DOCKER_IMAGE: ${{ secrets.DOCKER_IMAGE || 'ghcr.io/eooce/firefox:latest' }}
   MEMORY: ${{ secrets.MEMORY || '1536M' }}
   DISK: ${{ secrets.DISK || '2048M' }}
-  # 不再硬编码 CF_API，而是从 secret 读取，在步骤中直接使用
 
 jobs:
-  deploy-app:
+  deploy:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: 检出代码
+        uses: actions/checkout@v4
 
-    - name: Install CF CLI
-      run: |
-        wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo apt-key add -
-        echo "deb https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
-        sudo apt-get update
-        sudo apt-get install -y cf8-cli
+      - name: 安装 CF CLI
+        run: |
+          wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo apt-key add -
+          echo "deb https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
+          sudo apt-get update
+          sudo apt-get install -y cf8-cli
 
-    - name: Determine app name
-      run: |
-        RANDOM_STR=$(head /dev/urandom | tr -dc 'a-z' | head -c 6)
-        if [ -n "${{ github.event.inputs.app_name }}" ]; then
-          echo "APP_NAME=${{ github.event.inputs.app_name }}" >> $GITHUB_ENV
-        else
-          echo "APP_NAME=firefox-$RANDOM_STR" >> $GITHUB_ENV
-        fi
-        echo "使用API端点: ${{ secrets.CF_API }}"
-        echo "应用名称: $APP_NAME"
+      - name: 确定应用名称
+        run: |
+          RANDOM_STR=$(head /dev/urandom | tr -dc 'a-z' | head -c 6)
+          if [ -n "${{ github.event.inputs.app_name }}" ]; then
+            echo "APP_NAME=${{ github.event.inputs.app_name }}" >> $GITHUB_ENV
+          else
+            echo "APP_NAME=firefox-$RANDOM_STR" >> $GITHUB_ENV
+          fi
+          echo "将部署应用: $APP_NAME"
 
-    - name: Login to Cloud Foundry
-      run: |
-        # 使用 secret 中的 CF_API、CF_USER、CF_PASS
-        cf login -a "${{ secrets.CF_API }}" -u "${{ secrets.CF_USER }}" -p "${{ secrets.CF_PASS }}"
+      - name: 登录 Cloud Foundry
+        run: |
+          cf login -a "${{ secrets.CF_API }}" -u "${{ secrets.CF_USER }}" -p "${{ secrets.CF_PASS }}"
+          ORG=$(cf orgs | tail -n +4 | head -1 | awk '{print $1}')
+          SPACE=$(cf spaces | tail -n +4 | head -1 | awk '{print $1}')
+          echo "ORG=$ORG" >> $GITHUB_ENV
+          echo "SPACE=$SPACE" >> $GITHUB_ENV
+          cf login -a "${{ secrets.CF_API }}" -u "${{ secrets.CF_USER }}" -p "${{ secrets.CF_PASS }}" -o "$ORG" -s "$SPACE"
 
-        # 获取第一个组织（跳过标题行）
-        ORG=$(cf orgs | tail -n +4 | head -1 | awk '{print $1}')
-        echo "Selected org: $ORG"
-        echo "ORG=$ORG" >> $GITHUB_ENV
+      - name: 生成 manifest.yml（所有配置内嵌在此）
+        run: |
+          cat > manifest.yml <<EOF
+          applications:
+          - name: ${{ env.APP_NAME }}
+            memory: ${{ env.MEMORY }}
+            disk-quota: ${{ env.DISK }}
+            docker:
+              image: ${{ env.DOCKER_IMAGE }}
+            health-check-type: process
+            timeout: 300
+            instances: 1
+            env:
+              TZ: Asia/Shanghai
+              KEEP_APP_RUNNING: "1"
+              ENABLE_CJK_FONT: "1"
+              DISPLAY_WIDTH: "1600"
+              DISPLAY_HEIGHT: "900"
+              # 安全相关变量（会在后续步骤通过 cf set-env 单独设置）
+          EOF
+          echo "manifest.yml 已生成"
 
-        # 获取第一个空间（跳过标题行）
-        SPACE=$(cf spaces | tail -n +4 | head -1 | awk '{print $1}')
-        echo "Selected space: $SPACE"
-        echo "SPACE=$SPACE" >> $GITHUB_ENV
+      - name: 部署应用（先不启动）
+        run: |
+          cf push ${{ env.APP_NAME }} -f manifest.yml --no-start
 
-        # 使用获取的组织和空间重新登录
-        cf login -a "${{ secrets.CF_API }}" -u "${{ secrets.CF_USER }}" -p "${{ secrets.CF_PASS }}" -o "$ORG" -s "$SPACE"
+      - name: 设置安全及自定义环境变量
+        run: |
+          # 强制 HTTPS + Web 认证
+          cf set-env ${{ env.APP_NAME }} SECURE_CONNECTION "1"
+          cf set-env ${{ env.APP_NAME }} WEB_AUTHENTICATION "1"
+          cf set-env ${{ env.APP_NAME }} WEB_AUTHENTICATION_USERNAME "${{ secrets.WEB_AUTH_USERNAME }}"
+          cf set-env ${{ env.APP_NAME }} WEB_AUTHENTICATION_PASSWORD "${{ secrets.WEB_AUTH_PASSWORD }}"
 
-    - name: Deploy application
-      run: |
-        if cf push ${{ env.APP_NAME }} --docker-image ${{ env.DOCKER_IMAGE }} -m ${{ env.MEMORY }} -k ${{ env.DISK }} --health-check-type port; then
-          echo "Deployment successful"
-        else
-          cf delete ${{ env.APP_NAME }} -f
-          echo "伙计,没资源了,部署失败,请明天早上8:10至9:00再尝试部署,已清理失败部署残留"
-          exit 1
-        fi
-        
-    - name: Set environment variables and restart app
-      run: |
-        # 使用 FIREFOX_PASSWORD 作为 VNC 密码
-        cf set-env ${{ env.APP_NAME }} LANG "zh_CN.UTF-8"
-        cf set-env ${{ env.APP_NAME }} VNC_PASSWORD "${{ secrets.FIREFOX_PASSWORD }}"
-        
-        # 可选：从 .env 文件读取自定义环境变量
-        if [ -f .env ]; then
-          while IFS= read -r line; do
-            if [[ ! "$line" =~ ^# ]] && [[ -n "$line" ]]; then
-              IFS='=' read -r key value <<< "$line"
-              cf set-env ${{ env.APP_NAME }} "$key" "$value"
-            fi
-          done < .env
-        fi
-        
-        sleep 3
-        cf restage ${{ env.APP_NAME }}
+          # VNC 加密与密码
+          cf set-env ${{ env.APP_NAME }} SECURE_CONNECTION_VNC_METHOD "TLS"
+          cf set-env ${{ env.APP_NAME }} VNC_PASSWORD "${{ secrets.FIREFOX_PASSWORD }}"
 
-    - name: Verify deployment
-      run: |
-        STATUS=$(cf app ${{ env.APP_NAME }} | grep "requested state:" | awk '{print $3}')
-        if [ "$STATUS" = "started" ]; then
-          echo "✅ firefox启动成功"
-        else
-          echo "❌ 应用启动失败，当前状态: $STATUS"
-          echo "查看应用日志:"
-          cf logs ${{ env.APP_NAME }} --recent
-          exit 1
-        fi
-        
-    - name: 详细部署信息
-      run: |
-        echo "🚀 部署完成！详细信息如下："
-        echo "API端点: ${{ secrets.CF_API }}"
-        echo "组织(ORG): ${{ env.ORG }}"
-        echo "空间(SPACE): ${{ env.SPACE }}"
-        echo "应用名称(App Name): ${{ env.APP_NAME }}"
+          # 可选：如果仓库根目录有 .env 文件，则读取并设置
+          if [ -f .env ]; then
+            while IFS= read -r line; do
+              if [[ ! "$line" =~ ^# ]] && [[ -n "$line" ]]; then
+                IFS='=' read -r key value <<< "$line"
+                cf set-env ${{ env.APP_NAME }} "$key" "$value"
+              fi
+            done < .env
+          fi
 
-        ROUTE=$(cf app ${{ env.APP_NAME }} | grep "routes:" | awk '{print $2}')
-        if [ -n "$ROUTE" ]; then
-          echo "Firefox—URL: https://$ROUTE"
-        else
-          echo "⚠️ 未找到应用路由，请检查部署状态。"
-        fi
+          # 启动应用
+          cf start ${{ env.APP_NAME }}
+
+          # 等待启动完成
+          sleep 15
+
+      - name: 验证部署状态
+        run: |
+          STATUS=$(cf app ${{ env.APP_NAME }} | grep "requested state:" | awk '{print $3}')
+          if [ "$STATUS" = "started" ]; then
+            echo "✅ 应用启动成功"
+          else
+            echo "❌ 应用启动失败，当前状态: $STATUS"
+            echo "查看日志："
+            cf logs ${{ env.APP_NAME }} --recent
+            exit 1
+          fi
+
+      - name: 输出部署信息
+        run: |
+          echo "🚀 部署完成！"
+          echo "组织: ${{ env.ORG }}"
+          echo "空间: ${{ env.SPACE }}"
+          echo "应用名称: ${{ env.APP_NAME }}"
+          ROUTE=$(cf app ${{ env.APP_NAME }} | grep "routes:" | awk '{print $2}')
+          if [ -n "$ROUTE" ]; then
+            echo "🌐 访问地址: https://$ROUTE"
+            echo "🔐 Web 认证用户名: ${{ secrets.WEB_AUTH_USERNAME }}"
+          else
+            echo "⚠️ 未找到路由，请检查应用状态"
+          fi
