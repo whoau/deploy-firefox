@@ -1,18 +1,96 @@
----
-version: 1
-applications:
-  - name: firefox
-    instances: 1
-    memory: 2G
-    disk_quota: 2G
-    timeout: 180
-    health-check-type: port
-    docker:
-      image: jlesage/firefox:latest
-    env:
-      TZ: Asia/Shanghai
-      DISPLAY_WIDTH: "1600"
-      DISPLAY_HEIGHT: "900"
-      KEEP_APP_RUNNING: "1"
-      ENABLE_CJK_FONT: "1"
-      VNC_PASSWORD: ((vnc_password))
+name: Deploy Firefox to Cloud Foundry
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-foundry-firefox
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Cloud Foundry CLI v8
+        shell: bash
+        run: |
+          wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/cli.cloudfoundry.org.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cli.cloudfoundry.org.gpg] https://packages.cloudfoundry.org/debian stable main" \
+            | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
+          sudo apt-get update
+          sudo apt-get install -y cf8-cli jq
+
+      - name: Create manifest
+        shell: bash
+        run: |
+          cat > manifest.yml <<'YAML'
+          ---
+          version: 1
+          applications:
+            - name: firefox
+              instances: 1
+              memory: 2G
+              disk_quota: 2G
+              timeout: 180
+              health-check-type: port
+              docker:
+                image: jlesage/firefox:latest
+              env:
+                TZ: Asia/Shanghai
+                DISPLAY_WIDTH: "1600"
+                DISPLAY_HEIGHT: "900"
+                KEEP_APP_RUNNING: "1"
+                ENABLE_CJK_FONT: "1"
+                VNC_PASSWORD: ((firefox_password))
+          YAML
+
+      - name: Login and automatically select org and space
+        shell: bash
+        env:
+          CF_API: ${{ secrets.CF_API }}
+          CF_USERNAME: ${{ secrets.CF_USERNAME }}
+          CF_PASSWORD: ${{ secrets.CF_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cf api "$CF_API"
+          cf auth "$CF_USERNAME" "$CF_PASSWORD"
+
+          ORGS_JSON="$(cf curl '/v3/organizations?per_page=5000')"
+          ORG_COUNT="$(jq '.pagination.total_results' <<<"$ORGS_JSON")"
+          if [ "$ORG_COUNT" -ne 1 ]; then
+            echo "Expected exactly one accessible org, found $ORG_COUNT:"
+            jq -r '.resources[].name' <<<"$ORGS_JSON"
+            exit 1
+          fi
+          ORG_NAME="$(jq -r '.resources[0].name' <<<"$ORGS_JSON")"
+          ORG_GUID="$(jq -r '.resources[0].guid' <<<"$ORGS_JSON")"
+          cf target -o "$ORG_NAME"
+
+          SPACES_JSON="$(cf curl "/v3/spaces?organization_guids=$ORG_GUID&per_page=5000")"
+          SPACE_COUNT="$(jq '.pagination.total_results' <<<"$SPACES_JSON")"
+          if [ "$SPACE_COUNT" -ne 1 ]; then
+            echo "Expected exactly one accessible space in $ORG_NAME, found $SPACE_COUNT:"
+            jq -r '.resources[].name' <<<"$SPACES_JSON"
+            exit 1
+          fi
+          SPACE_NAME="$(jq -r '.resources[0].name' <<<"$SPACES_JSON")"
+          cf target -o "$ORG_NAME" -s "$SPACE_NAME"
+          echo "Using org=$ORG_NAME, space=$SPACE_NAME"
+
+      - name: Deploy Firefox
+        shell: bash
+        env:
+          FIREFOX_PASSWORD: ${{ secrets.FIREFOX_PASSWORD }}
+        run: |
+          cf push -f manifest.yml --var firefox_password="$FIREFOX_PASSWORD"
+          cf app firefox
