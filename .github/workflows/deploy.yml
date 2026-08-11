@@ -58,8 +58,8 @@ jobs:
         shell: bash
         env:
           CF_API: ${{ secrets.CF_API }}
-          CF_USERNAME: ${{ secrets.CF_USERNAME }}
-          CF_PASSWORD: ${{ secrets.CF_PASSWORD }}
+          CF_USER: ${{ secrets.CF_USER }}
+          CF_PASS: ${{ secrets.CF_PASS }}
         run: |
           set -euo pipefail
           cf api "$CF_API"
