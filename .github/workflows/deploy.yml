@@ -63,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           cf api "$CF_API"
-          cf auth "$CF_USERNAME" "$CF_PASSWORD"
+          cf auth "$CF_USER " "$CF_PASS"
 
           ORGS_JSON="$(cf curl '/v3/organizations?per_page=5000')"
           ORG_COUNT="$(jq '.pagination.total_results' <<<"$ORGS_JSON")"
