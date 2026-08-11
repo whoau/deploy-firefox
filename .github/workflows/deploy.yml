@@ -1,144 +1,18 @@
-name: Deploy Komari Panel to SAP CF
-
-on:
-  workflow_dispatch:
-
-
-env:
-  # 修改这里为实际可用的 Komari Docker 镜像
-  IMAGE: ghcr.io/komari-monitor/komari:latest
-  MEMORY: 1024M
-  DISK: 2048M
-
-
-jobs:
-
-  deploy:
-
-    runs-on: ubuntu-latest
-
-    steps:
-
-    - name: Install CF CLI
-      shell: bash
-      run: |
-        wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo apt-key add -
-
-        echo "deb https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
-
-        sudo apt update
-
-        sudo apt install -y cf8-cli
-
-
-    - name: Login SAP Cloud Foundry
-      shell: bash
-      env:
-        CF_API: ${{ secrets.CF_API }}
-        CF_USER: ${{ secrets.CF_USER }}
-        CF_PASS: ${{ secrets.CF_PASS }}
-
-      run: |
-
-        CF_API=$(echo "$CF_API" | tr -d '\r\n')
-        CF_USER=$(echo "$CF_USER" | tr -d '\r\n')
-        CF_PASS=$(echo "$CF_PASS" | tr -d '\r\n')
-
-        cf api "$CF_API"
-
-        cf auth "$CF_USER" "$CF_PASS"
-
-        cf target
-
-
-
-    - name: Auto Select Org And Space
-      shell: bash
-      run: |
-
-        echo "Getting org..."
-
-        ORG=$(cf orgs | sed '1,/name/d' | sed '/^$/d' | head -n 1)
-
-        echo "ORG=$ORG"
-
-
-        if [ -z "$ORG" ]; then
-          echo "No org found"
-          exit 1
-        fi
-
-
-        cf target -o "$ORG"
-
-
-        echo "Getting space..."
-
-
-        SPACE=$(cf spaces | sed '1,/name/d' | sed '/^$/d' | head -n 1)
-
-
-        echo "SPACE=$SPACE"
-
-
-        if [ -z "$SPACE" ]; then
-          echo "No space found"
-          exit 1
-        fi
-
-
-        echo "ORG=$ORG" >> $GITHUB_ENV
-        echo "SPACE=$SPACE" >> $GITHUB_ENV
-
-
-        cf target -o "$ORG" -s "$SPACE"
-
-
-
-    - name: Deploy Komari
-
-      shell: bash
-
-      run: |
-
-        APP_NAME="komari"
-
-        echo "APP_NAME=$APP_NAME" >> $GITHUB_ENV
-
-
-        echo "Deploying $APP_NAME"
-
-
-        cf push "$APP_NAME" \
-          --docker-image "$IMAGE" \
-          -m "$MEMORY" \
-          -k "$DISK" \
-          --health-check-type port
-
-
-
-    - name: Check App
-
-      shell: bash
-
-      run: |
-
-        cf app "$APP_NAME"
-
-
-
-    - name: Show URL
-
-      shell: bash
-
-      run: |
-
-        ROUTE=$(cf app "$APP_NAME" | awk '/routes:/ {print $2}')
-
-
-        echo "=========================="
-
-        echo "Komari URL:"
-        echo "https://$ROUTE"
-
-        echo "=========================="
+---
+version: 1
+applications:
+  - name: firefox
+    instances: 1
+    memory: 2G
+    disk_quota: 2G
+    timeout: 180
+    health-check-type: port
+    docker:
+      image: jlesage/firefox:latest
+    env:
+      TZ: Asia/Shanghai
+      DISPLAY_WIDTH: "1600"
+      DISPLAY_HEIGHT: "900"
+      KEEP_APP_RUNNING: "1"
+      ENABLE_CJK_FONT: "1"
+      VNC_PASSWORD: ((vnc_password))
