@@ -10,7 +10,7 @@ on:
 
 env:
   # 可从 Secrets 覆盖的默认值（如果没设置则使用硬编码默认）
-  DOCKER_IMAGE: ${{ secrets.DOCKER_IMAGE || 'ghcr.io/eooce/firefox:latest' }}
+  DOCKER_IMAGE: ${{ secrets.DOCKER_IMAGE || 'jlesage/firefox:latest' }}
   MEMORY: ${{ secrets.MEMORY || '1536M' }}
   DISK: ${{ secrets.DISK || '2048M' }}
 
