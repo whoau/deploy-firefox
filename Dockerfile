@@ -10,3 +10,5 @@ RUN chmod +x /usr/local/bin/profile-sync.sh \
              /etc/cont-finish.d/50-profile-backup.sh
 
 ENV PROFILE_DIR=/config
+
+RUN rm -f /etc/cont-init.d/08-clear-tmp-dir.sh
