@@ -4,51 +4,78 @@ on:
   workflow_dispatch:
     inputs:
       app_name:
-        description: '应用名称（可选，留空则自动生成）'
+        description: '应用名称（固定用同一个，留空用 firfox）'
         required: false
-        default: ''
+        default: 'firfox'
+      objectstore_plan:
+        description: 'Object Store plan（AWS 区域 s3-standard，Azure/GCP 区域看 cf marketplace）'
+        required: false
+        default: 's3-standard'
+
+permissions:
+  contents: read
+  packages: write
 
 env:
-  # 可从 Secrets 覆盖的默认值（如果没设置则使用硬编码默认）
-  DOCKER_IMAGE: ${{ secrets.DOCKER_IMAGE || 'jlesage/firefox:latest' }}
-  MEMORY: ${{ secrets.MEMORY || '1536M' }}
-  DISK: ${{ secrets.DISK || '2048M' }}
+  APP_NAME: ${{ github.event.inputs.app_name || 'firfox' }}
+  IMAGE: ghcr.io/${{ github.repository }}:latest
+  MEMORY: ${{ secrets.MEMORY || '2048M' }}
+  DISK: ${{ secrets.DISK || '4096M' }}
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送自定义镜像到 GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}
+
       - name: 安装 CF CLI
         run: |
-          wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo apt-key add -
-          echo "deb https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
+          wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo gpg --dearmor -o /usr/share/keyrings/cloudfoundry.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudfoundry.gpg] https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
           sudo apt-get update
           sudo apt-get install -y cf8-cli
 
-      - name: 确定应用名称
-        run: |
-          RANDOM_STR=$(head /dev/urandom | tr -dc 'a-z' | head -c 6)
-          if [ -n "${{ github.event.inputs.app_name }}" ]; then
-            echo "APP_NAME=${{ github.event.inputs.app_name }}" >> $GITHUB_ENV
-          else
-            echo "APP_NAME=firefox-$RANDOM_STR" >> $GITHUB_ENV
-          fi
-          echo "将部署应用: $APP_NAME"
-
       - name: 登录 Cloud Foundry
+        env:
+          CF_API: ${{ secrets.CF_API }}
+          CF_USER: ${{ secrets.CF_USER }}
+          CF_PASS: ${{ secrets.CF_PASS }}
+          CF_ORG: ${{ secrets.CF_ORG }}
+          CF_SPACE: ${{ secrets.CF_SPACE }}
         run: |
-          cf login -a "${{ secrets.CF_API }}" -u "${{ secrets.CF_USER }}" -p "${{ secrets.CF_PASS }}"
-          ORG=$(cf orgs | tail -n +4 | head -1 | awk '{print $1}')
-          SPACE=$(cf spaces | tail -n +4 | head -1 | awk '{print $1}')
-          echo "ORG=$ORG" >> $GITHUB_ENV
-          echo "SPACE=$SPACE" >> $GITHUB_ENV
-          cf login -a "${{ secrets.CF_API }}" -u "${{ secrets.CF_USER }}" -p "${{ secrets.CF_PASS }}" -o "$ORG" -s "$SPACE"
+          if [ -n "$CF_ORG" ] && [ -n "$CF_SPACE" ]; then
+            cf login -a "$CF_API" -u "$CF_USER" -p "$CF_PASS" -o "$CF_ORG" -s "$CF_SPACE"
+          else
+            cf login -a "$CF_API" -u "$CF_USER" -p "$CF_PASS"
+            ORG=$(cf orgs | tail -n +4 | head -1 | awk '{print $1}')
+            SPACE=$(cf spaces | tail -n +4 | head -1 | awk '{print $1}')
+            cf target -o "$ORG" -s "$SPACE"
+          fi
+          cf target
 
-      - name: 生成 manifest.yml（所有配置内嵌在此）
+      - name: 创建 Object Store 服务（已存在则跳过）
+        run: |
+          if ! cf service ff-profile-store >/dev/null 2>&1; then
+            cf create-service objectstore "${{ github.event.inputs.objectstore_plan }}" ff-profile-store
+          fi
+          cf service ff-profile-store
+
+      - name: 生成 manifest.yml
         run: |
           cat > manifest.yml <<EOF
           applications:
@@ -56,74 +83,57 @@ jobs:
             memory: ${{ env.MEMORY }}
             disk-quota: ${{ env.DISK }}
             docker:
-              image: ${{ env.DOCKER_IMAGE }}
+              image: ${{ env.IMAGE }}
             health-check-type: process
             timeout: 300
             instances: 1
+            services:
+              - ff-profile-store
             env:
               TZ: Asia/Shanghai
               KEEP_APP_RUNNING: "1"
               ENABLE_CJK_FONT: "1"
-              DISPLAY_WIDTH: "1600"
-              DISPLAY_HEIGHT: "900"
-              # 安全相关变量（会在后续步骤通过 cf set-env 单独设置）
+              DISPLAY_WIDTH: "1280"
+              DISPLAY_HEIGHT: "720"
+              PROFILE_DIR: "/config"
+              FF_OPEN_URL: "https://dash.pingless.org/account/afk|https://dash.netherite-host.de/coins"
           EOF
-          echo "manifest.yml 已生成"
+          cat manifest.yml
 
       - name: 部署应用（先不启动）
-        run: |
-          cf push ${{ env.APP_NAME }} -f manifest.yml --no-start
+        run: cf push "$APP_NAME" -f manifest.yml --no-start
 
       - name: 设置安全及自定义环境变量
+        env:
+          WEB_AUTH_USERNAME: ${{ secrets.WEB_AUTH_USERNAME }}
+          WEB_AUTH_PASSWORD: ${{ secrets.WEB_AUTH_PASSWORD }}
+          FIREFOX_PASSWORD: ${{ secrets.FIREFOX_PASSWORD }}
+          PROFILE_BACKUP_PASSWORD: ${{ secrets.PROFILE_BACKUP_PASSWORD }}
         run: |
-          # 强制 HTTPS + Web 认证
-          cf set-env ${{ env.APP_NAME }} SECURE_CONNECTION "1"
-          cf set-env ${{ env.APP_NAME }} WEB_AUTHENTICATION "1"
-          cf set-env ${{ env.APP_NAME }} WEB_AUTHENTICATION_USERNAME "${{ secrets.WEB_AUTH_USERNAME }}"
-          cf set-env ${{ env.APP_NAME }} WEB_AUTHENTICATION_PASSWORD "${{ secrets.WEB_AUTH_PASSWORD }}"
-
-          # VNC 加密与密码
-          cf set-env ${{ env.APP_NAME }} SECURE_CONNECTION_VNC_METHOD "TLS"
-          cf set-env ${{ env.APP_NAME }} VNC_PASSWORD "${{ secrets.FIREFOX_PASSWORD }}"
-
-          # 可选：如果仓库根目录有 .env 文件，则读取并设置
-          if [ -f .env ]; then
-            while IFS= read -r line; do
-              if [[ ! "$line" =~ ^# ]] && [[ -n "$line" ]]; then
-                IFS='=' read -r key value <<< "$line"
-                cf set-env ${{ env.APP_NAME }} "$key" "$value"
-              fi
-            done < .env
+          test -n "$WEB_AUTH_USERNAME" && test -n "$WEB_AUTH_PASSWORD" || { echo "缺少 WEB_AUTH secrets"; exit 1; }
+          cf set-env "$APP_NAME" SECURE_CONNECTION "1"
+          cf set-env "$APP_NAME" WEB_AUTHENTICATION "1"
+          cf set-env "$APP_NAME" WEB_AUTHENTICATION_USERNAME "$WEB_AUTH_USERNAME"
+          cf set-env "$APP_NAME" WEB_AUTHENTICATION_PASSWORD "$WEB_AUTH_PASSWORD"
+          cf set-env "$APP_NAME" SECURE_CONNECTION_VNC_METHOD "TLS"
+          cf set-env "$APP_NAME" VNC_PASSWORD "$FIREFOX_PASSWORD"
+          if [ -n "$PROFILE_BACKUP_PASSWORD" ]; then
+            cf set-env "$APP_NAME" PROFILE_BACKUP_PASSWORD "$PROFILE_BACKUP_PASSWORD"
+          else
+            echo "警告: 未设置 PROFILE_BACKUP_PASSWORD，profile 备份不加密"
           fi
-
-          # 启动应用
-          cf start ${{ env.APP_NAME }}
-
-          # 等待启动完成
-          sleep 15
+          cf start "$APP_NAME"
 
       - name: 验证部署状态
         run: |
-          STATUS=$(cf app ${{ env.APP_NAME }} | grep "requested state:" | awk '{print $3}')
-          if [ "$STATUS" = "started" ]; then
-            echo "✅ 应用启动成功"
-          else
-            echo "❌ 应用启动失败，当前状态: $STATUS"
-            echo "查看日志："
-            cf logs ${{ env.APP_NAME }} --recent
-            exit 1
-          fi
-
-      - name: 输出部署信息
-        run: |
-          echo "🚀 部署完成！"
-          echo "组织: ${{ env.ORG }}"
-          echo "空间: ${{ env.SPACE }}"
-          echo "应用名称: ${{ env.APP_NAME }}"
-          ROUTE=$(cf app ${{ env.APP_NAME }} | grep "routes:" | awk '{print $2}')
-          if [ -n "$ROUTE" ]; then
-            echo "🌐 访问地址: https://$ROUTE"
-            echo "🔐 Web 认证用户名: ${{ secrets.WEB_AUTH_USERNAME }}"
-          else
-            echo "⚠️ 未找到路由，请检查应用状态"
-          fi
+          for i in $(seq 1 30); do
+            STATE=$(cf app "$APP_NAME" | awk '/^instances:/{print $2}')
+            echo "instances: $STATE"
+            case "$STATE" in *running*) break;; esac
+            sleep 10
+          done
+          cf app "$APP_NAME"
+          ROUTE=$(cf app "$APP_NAME" | awk '/^routes:/{print $2}')
+          echo "访问地址: https://$ROUTE"
+          curl -sk -o /dev/null -w "HTTP %{http_code}\n" "https://$ROUTE/" || true
+          cf logs "$APP_NAME" --recent | tail -50
