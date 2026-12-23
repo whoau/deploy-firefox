@@ -2,138 +2,122 @@ name: 自动部署 Firefox 到 SAP Cloud Foundry
 
 on:
   workflow_dispatch:
-    inputs:
-      app_name:
-        description: '应用名称（固定用同一个，留空用 firfox）'
-        required: false
-        default: 'firfox'
-      objectstore_plan:
-        description: 'Object Store plan（AWS 区域 s3-standard，Azure/GCP 区域看 cf marketplace）'
-        required: false
-        default: 's3-standard'
+      inputs:
+            app_name:
+                    description: '应用名称（固定用同一个，留空用 firfox）'
+                            required: false
+                                    default: 'firfox'
 
-permissions:
-  contents: read
-  packages: write
+                                    permissions:
+                                       contents: read
+                                         packages: write
 
-env:
-  APP_NAME: ${{ github.event.inputs.app_name || 'firfox' }}
-  IMAGE: ghcr.io/${{ github.repository }}:latest
-  MEMORY: ${{ secrets.MEMORY || '2048M' }}
-  DISK: ${{ secrets.DISK || '4096M' }}
+                    env:
+    APP_NAME: ${{ github.event.inputs.app_name || 'firfox' }}
+      IMAGE: ghcr.io/${{ github.repository }}:latest
+      MEMORY: ${{ secrets.MEMORY || '2048M' }}
+      DISK: ${{ secrets.DISK || '2048M' }}
 
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
+    jobs:
+      deploy:
+          runs-on: ubuntu-latest
+              steps:
+                - name: 检出代码
+                          uses: actions/checkout@v4
 
-      - name: 登录 GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+                        - name: 登录 GHCR
+                          uses: docker/login-action@v3
+                          with:
+                            registry: ghcr.io
+                                      username: ${{ github.actor }}
+                                      password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 构建并推送自定义镜像到 GHCR
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ${{ env.IMAGE }}
+                                  - name: 构建并推送自定义镜像到 GHCR
+                                    uses: docker/build-push-action@v6
+                                    with:
+                                      context: .
+                                                push: true
+                                                tags: ${{ env.IMAGE }}
 
-      - name: 安装 CF CLI
-        run: |
-          wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo gpg --dearmor -o /usr/share/keyrings/cloudfoundry.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudfoundry.gpg] https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
-          sudo apt-get update
-          sudo apt-get install -y cf8-cli
+                                            - name: 安装 CF CLI
+                                              run: |
+                                                  wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo gpg --dearmor -o /usr/share/keyrings/cloudfoundry.gpg
+                                                            echo "deb [signed-by=/usr/share/keyrings/cloudfoundry.gpg] https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
+                                                            sudo apt-get update
+                                                            sudo apt-get install -y cf8-cli
 
-      - name: 登录 Cloud Foundry
-        env:
-          CF_API: ${{ secrets.CF_API }}
-          CF_USER: ${{ secrets.CF_USER }}
-          CF_PASS: ${{ secrets.CF_PASS }}
-          CF_ORG: ${{ secrets.CF_ORG }}
-          CF_SPACE: ${{ secrets.CF_SPACE }}
-        run: |
-          if [ -n "$CF_ORG" ] && [ -n "$CF_SPACE" ]; then
-            cf login -a "$CF_API" -u "$CF_USER" -p "$CF_PASS" -o "$CF_ORG" -s "$CF_SPACE"
-          else
-            cf login -a "$CF_API" -u "$CF_USER" -p "$CF_PASS"
-            ORG=$(cf orgs | tail -n +4 | head -1 | awk '{print $1}')
-            SPACE=$(cf spaces | tail -n +4 | head -1 | awk '{print $1}')
-            cf target -o "$ORG" -s "$SPACE"
-          fi
-          cf target
+                                                        - name: 登录 Cloud Foundry
+                                                          env:
+                                                            CF_API: ${{ secrets.CF_API }}
+                                                            CF_USER: ${{ secrets.CF_USER }}
+                                                            CF_PASS: ${{ secrets.CF_PASS }}
+                                                            CF_ORG: ${{ secrets.CF_ORG }}
+                                                            CF_SPACE: ${{ secrets.CF_SPACE }}
+                                                          run: |
+                                                            if [ -n "$CF_ORG" ] && [ -n "$CF_SPACE" ]; then
+                                                              cf login -a "$CF_API" -u "$CF_USER" -p "$CF_PASS" -o "$CF_ORG" -s "$CF_SPACE"
+                                                            else
+                                                              cf login -a "$CF_API" -u "$CF_USER" -p "$CF_PASS"
+                                                              ORG=$(cf orgs | tail -n +4 | head -1 | awk '{print $1}')
+                                                              SPACE=$(cf spaces | tail -n +4 | head -1 | awk '{print $1}')
+                                                              cf target -o "$ORG" -s "$SPACE"
+                                                            fi
+                                                            cf target
 
-      - name: 创建 Object Store 服务（已存在则跳过）
-        run: |
-          if ! cf service ff-profile-store >/dev/null 2>&1; then
-            cf create-service objectstore "${{ github.event.inputs.objectstore_plan }}" ff-profile-store
-          fi
-          cf service ff-profile-store
+                                                        - name: 生成 manifest.yml
+                                                          run: |
+                                                            cat > manifest.yml <<EOF
+                                                            applications:
+                                                            - name: ${{ env.APP_NAME }}
+                                                              memory: ${{ env.MEMORY }}
+                                                              disk-quota: ${{ env.DISK }}
+                                                              docker:
+                                                                image: ${{ env.IMAGE }}
+                                                              health-check-type: process
+                                                              timeout: 300
+                                                              instances: 1
+                                                              env:
+                                                                TZ: Asia/Shanghai
+                                                                KEEP_APP_RUNNING: "1"
+                                                                ENABLE_CJK_FONT: "1"
+                                                                DISPLAY_WIDTH: "1280"
+                                                                DISPLAY_HEIGHT: "720"
+                                                                PROFILE_DIR: "/config"
+                                                                FF_OPEN_URL: "https://dash.pingless.org/account/afk|https://dash.netherite-host.de/coins"
+                                                            EOF
+                                                            cat manifest.yml
 
-      - name: 生成 manifest.yml
-        run: |
-          cat > manifest.yml <<EOF
-          applications:
-          - name: ${{ env.APP_NAME }}
-            memory: ${{ env.MEMORY }}
-            disk-quota: ${{ env.DISK }}
-            docker:
-              image: ${{ env.IMAGE }}
-            health-check-type: process
-            timeout: 300
-            instances: 1
-            services:
-              - ff-profile-store
-            env:
-              TZ: Asia/Shanghai
-              KEEP_APP_RUNNING: "1"
-              ENABLE_CJK_FONT: "1"
-              DISPLAY_WIDTH: "1280"
-              DISPLAY_HEIGHT: "720"
-              PROFILE_DIR: "/config"
-              FF_OPEN_URL: "https://dash.pingless.org/account/afk|https://dash.netherite-host.de/coins"
-          EOF
-          cat manifest.yml
+                                                        - name: 部署应用（先不启动）
+                                                          run: |
+                                                            cf stop "$APP_NAME" || true
+                                                            cf push "$APP_NAME" -f manifest.yml --no-start
 
-      - name: 部署应用（先不启动）
-        run: cf push "$APP_NAME" -f manifest.yml --no-start
+                                                        - name: 设置安全及自定义环境变量
+                                                          env:
+                                                            WEB_AUTH_USERNAME: ${{ secrets.WEB_AUTH_USERNAME }}
+                                                            WEB_AUTH_PASSWORD: ${{ secrets.WEB_AUTH_PASSWORD }}
+                                                            FIREFOX_PASSWORD: ${{ secrets.FIREFOX_PASSWORD }}
+                                                          run: |
+                                                            test -n "$WEB_AUTH_USERNAME" && test -n "$WEB_AUTH_PASSWORD" || { echo "缺少 WEB_AUTH secrets"; exit 1; }
+                                                            cf set-env "$APP_NAME" SECURE_CONNECTION "1"
+                                                            cf set-env "$APP_NAME" WEB_AUTHENTICATION "1"
+                                                            cf set-env "$APP_NAME" WEB_AUTHENTICATION_USERNAME "$WEB_AUTH_USERNAME"
+                                                            cf set-env "$APP_NAME" WEB_AUTHENTICATION_PASSWORD "$WEB_AUTH_PASSWORD"
+                                                            cf set-env "$APP_NAME" SECURE_CONNECTION_VNC_METHOD "TLS"
+                                                            cf set-env "$APP_NAME" VNC_PASSWORD "$FIREFOX_PASSWORD"
+                                                            cf start "$APP_NAME"
 
-      - name: 设置安全及自定义环境变量
-        env:
-          WEB_AUTH_USERNAME: ${{ secrets.WEB_AUTH_USERNAME }}
-          WEB_AUTH_PASSWORD: ${{ secrets.WEB_AUTH_PASSWORD }}
-          FIREFOX_PASSWORD: ${{ secrets.FIREFOX_PASSWORD }}
-          PROFILE_BACKUP_PASSWORD: ${{ secrets.PROFILE_BACKUP_PASSWORD }}
-        run: |
-          test -n "$WEB_AUTH_USERNAME" && test -n "$WEB_AUTH_PASSWORD" || { echo "缺少 WEB_AUTH secrets"; exit 1; }
-          cf set-env "$APP_NAME" SECURE_CONNECTION "1"
-          cf set-env "$APP_NAME" WEB_AUTHENTICATION "1"
-          cf set-env "$APP_NAME" WEB_AUTHENTICATION_USERNAME "$WEB_AUTH_USERNAME"
-          cf set-env "$APP_NAME" WEB_AUTHENTICATION_PASSWORD "$WEB_AUTH_PASSWORD"
-          cf set-env "$APP_NAME" SECURE_CONNECTION_VNC_METHOD "TLS"
-          cf set-env "$APP_NAME" VNC_PASSWORD "$FIREFOX_PASSWORD"
-          if [ -n "$PROFILE_BACKUP_PASSWORD" ]; then
-            cf set-env "$APP_NAME" PROFILE_BACKUP_PASSWORD "$PROFILE_BACKUP_PASSWORD"
-          else
-            echo "警告: 未设置 PROFILE_BACKUP_PASSWORD，profile 备份不加密"
-          fi
-          cf start "$APP_NAME"
-
-      - name: 验证部署状态
-        run: |
-          for i in $(seq 1 30); do
-            STATE=$(cf app "$APP_NAME" | awk '/^instances:/{print $2}')
-            echo "instances: $STATE"
-            case "$STATE" in *running*) break;; esac
-            sleep 10
-          done
-          cf app "$APP_NAME"
-          ROUTE=$(cf app "$APP_NAME" | awk '/^routes:/{print $2}')
-          echo "访问地址: https://$ROUTE"
-          curl -sk -o /dev/null -w "HTTP %{http_code}\n" "https://$ROUTE/" || true
-          cf logs "$APP_NAME" --recent | tail -50
+                                                        - name: 验证部署状态
+                                                          run: |
+                                                            for i in $(seq 1 30); do
+                                                              STATE=$(cf app "$APP_NAME" | awk '/^instances:/{print $2}')
+                                                              echo "instances: $STATE"
+                                                              case "$STATE" in *running*) break;; esac
+                                                              sleep 10
+                                                            done
+                                                            cf app "$APP_NAME"
+                                                            ROUTE=$(cf app "$APP_NAME" | awk '/^routes:/{print $2}')
+                                                            echo "访问地址: https://$ROUTE"
+                                                            curl -sk -o /dev/null -w "HTTP %{http_code}\n" "https://$ROUTE/" || true
+                                                            cf logs "$APP_NAME" --recent | tail -50
+                                                  
